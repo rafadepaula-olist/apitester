@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use apitester_auth::{apply_auth, AuthRequestContext};
 use apitester_core::models::{
     resolve_auth, AppSettings, AuthConfig, Collection, CollectionNode, ConsoleLogEntry,
     ConsoleLogLevel, Cookie, Environment, Folder, HistoryEntry, HttpMethod, KeyValue,
@@ -15,7 +14,7 @@ use apitester_import_export::CodegenLanguage;
 use apitester_net::{introspect_schema, HttpClient, HttpRequestOptions};
 use apitester_proxy::{CaptureProxyServer, CapturedExchange};
 use apitester_runner::{
-    CollectionRunReport, LoadTestSummary, LoadTimelinePoint, RequestRunResult, RunnerProgressEvent,
+    build_auth_context, execute_with_auth, CollectionRunReport, LoadTestSummary, LoadTimelinePoint, RequestRunResult, RunnerProgressEvent,
 };
 use apitester_scripting::{run_script, ScriptExecutionInput};
 use chrono::Utc;
@@ -38,10 +37,11 @@ use crate::theme::{
     method_color_for_mode, primary_button, status_badge, status_color_for_mode, subtle_divider,
     underline_tab, Palette,
 };
+use crate::widgets::binary_view;
 use crate::widgets::auth_editor::auth_editor_ui;
 use crate::widgets::icons::{rail_icon_button, RailIcon};
 use crate::widgets::kv_table::{form_data_table_ui, kv_table_ui, variables_table_ui};
-use crate::widgets::modals::{
+use crate::widgets::modals::{self,
     import_from_file_path, render_capture_proxy_tab, render_code_drawer,
     render_collection_settings_tab, render_import_export_tab, render_runner_tab,
     render_settings_tab,
@@ -73,6 +73,10 @@ pub struct ApiTesterApp {
 
     pub tabs: Vec<AppTab>,
     pub active_tab: usize,
+    /// Most recently focused request tab; the Load Tester benchmarks this request.
+    pub last_request_tab: Option<Uuid>,
+    /// `(active_tab, tab count)` last scrolled into view in the tab strip.
+    tab_strip_scrolled: Option<(usize, usize)>,
 
     pub sidebar_open: bool,
     pub sidebar_tab: SidebarTab,
@@ -181,6 +185,8 @@ impl ApiTesterApp {
                 ProtocolConfig::Http,
             )))],
             active_tab: 0,
+            last_request_tab: None,
+            tab_strip_scrolled: None,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Collections,
             collapsed_collections: HashSet::new(),
@@ -472,6 +478,7 @@ impl ApiTesterApp {
                                     response: Some(resp.clone()),
                                 });
                                 tab.last_error = None;
+                                tab.resp_image = None;
                                 tab.response = Some(resp);
                             }
                             Err(err) => {
@@ -649,6 +656,11 @@ impl ApiTesterApp {
                         }
                     }
                 },
+                UiMessage::ResponseSaved(res) => match res {
+                    Ok(Some(path)) => self.notify_status(format!("Response saved to {}", path.display())),
+                    Ok(None) => self.notify_status("Save cancelled."),
+                    Err(err) => self.notify_status(format!("Save failed: {err}")),
+                },
                 UiMessage::ExportFileSaved(res) => {
                     let msg = match res {
                         Ok(Some(path)) => format!("Saved to {}", path.display()),
@@ -697,6 +709,14 @@ impl ApiTesterApp {
                 self.persist_collection(&col);
             }
         }
+    }
+
+    /// Request tab the Load Tester targets: the last focused request tab, else the first one.
+    pub fn load_test_target(&self) -> Option<&WorkbenchTab> {
+        let requests = || self.tabs.iter().filter_map(AppTab::as_request);
+        self.last_request_tab
+            .and_then(|id| requests().find(|t| t.id == id))
+            .or_else(|| requests().next())
     }
 
     pub fn send_active_http_request(&mut self) {
@@ -767,33 +787,18 @@ impl ApiTesterApp {
                 let resolved_auth = resolve_auth_variables(effective_auth, &resolver);
                 let auth_ctx = build_auth_context(&req, &resolver);
 
-                let auth_app = match apply_auth(&resolved_auth, &auth_ctx) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        let _ = tx.send(UiMessage::HttpFinished {
-                            tab_id,
-                            result: Err(format!("Auth error: {e}")),
-                            updated_globals,
-                            updated_env,
-                            updated_collection: (col_id, updated_col),
-                            extra_logs,
-                        });
-                        return;
-                    }
-                };
-
-                // 3. Execute HTTP request
-                let opts = HttpRequestOptions {
-                    extra_headers: auth_app.headers,
-                    extra_query: auth_app.query_params,
+                // 3. Apply auth (incl. Digest challenge round-trip) and execute HTTP request
+                let mut http_res = execute_with_auth(
+                    &HttpClient::new(),
+                    &req,
+                    &vars,
+                    &resolved_auth,
+                    &auth_ctx,
                     cookies,
                     settings,
-                };
-
-                let mut http_res = HttpClient::new()
-                    .execute(&req, &vars, &opts)
-                    .await
-                    .map_err(|e| e.to_string());
+                )
+                .await
+                .map_err(|e| e.to_string());
 
                 // 4. Post-response test script
                 if let Ok(resp) = &mut http_res {
@@ -1694,6 +1699,11 @@ impl ApiTesterApp {
                             })
                             .response;
 
+                        let strip_key = Some((idx, self.tabs.len()));
+                        if selected && self.tab_strip_scrolled != strip_key {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                            self.tab_strip_scrolled = strip_key;
+                        }
                         if selected {
                             ui.painter().hline(
                                 resp.rect.left() + 6.0..=resp.rect.right() - 6.0,
@@ -2059,41 +2069,62 @@ impl ApiTesterApp {
 
                 match tab.resp_sub_tab {
                     ResponseSubTab::Body => {
-                        let raw_text = resp.body_text().into_owned();
+                        let content_type = binary_view::content_type(&resp);
+                        let binary = binary_view::is_binary(&content_type, &resp.body);
+                        let raw_text = if binary {
+                            String::new()
+                        } else {
+                            resp.body_text().into_owned()
+                        };
                         let display_text = match tab.resp_body_view {
                             ResponseBodyView::Pretty => pretty_format_body(&raw_text),
                             ResponseBodyView::Raw => raw_text,
                         };
+                        let mut save_clicked = false;
                         ui.horizontal(|ui| {
-                            if underline_tab(
-                                ui,
-                                tab.resp_body_view == ResponseBodyView::Pretty,
-                                "Pretty",
-                                pal,
-                            )
-                            .clicked()
-                            {
-                                tab.resp_body_view = ResponseBodyView::Pretty;
+                            if !binary {
+                                if underline_tab(
+                                    ui,
+                                    tab.resp_body_view == ResponseBodyView::Pretty,
+                                    "Pretty",
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    tab.resp_body_view = ResponseBodyView::Pretty;
+                                }
+                                if underline_tab(
+                                    ui,
+                                    tab.resp_body_view == ResponseBodyView::Raw,
+                                    "Raw",
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    tab.resp_body_view = ResponseBodyView::Raw;
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut tab.resp_search)
+                                        .hint_text("Filter response...")
+                                        .desired_width(180.0),
+                                );
+                                if ghost_button(ui, "Copy", pal).clicked() {
+                                    ui.output_mut(|o| o.copied_text = display_text.clone());
+                                }
                             }
-                            if underline_tab(
-                                ui,
-                                tab.resp_body_view == ResponseBodyView::Raw,
-                                "Raw",
-                                pal,
-                            )
-                            .clicked()
-                            {
-                                tab.resp_body_view = ResponseBodyView::Raw;
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut tab.resp_search)
-                                    .hint_text("Filter response...")
-                                    .desired_width(180.0),
-                            );
-                            if ghost_button(ui, "Copy", pal).clicked() {
-                                ui.output_mut(|o| o.copied_text = display_text.clone());
-                            }
+                            save_clicked = ghost_button(ui, "Save Response...", pal).clicked();
                         });
+                        if save_clicked {
+                            let name = binary_view::suggested_file_name(&resp, &tab.request.url);
+                            let bytes = resp.body.clone();
+                            let tx = self.tx.clone();
+                            let egui_ctx = ui.ctx().clone();
+                            self.rt.spawn(async move {
+                                let res = modals::save_file_async(&name, bytes).await;
+                                let _ = tx.send(UiMessage::ResponseSaved(res));
+                                egui_ctx.request_repaint();
+                            });
+                        }
                         ui.add_space(4.0);
                         Frame::none()
                             .fill(pal.bg_input)
@@ -2102,9 +2133,63 @@ impl ApiTesterApp {
                             .inner_margin(Margin::same(10.0))
                             .show(ui, |ui| {
                                 ScrollArea::both().id_salt("resp_body_scroll").show(ui, |ui| {
-                                    let job =
-                                        highlight_body(&display_text, pal.is_dark, &tab.resp_search);
-                                    ui.label(job);
+                                    if !binary {
+                                        let job = highlight_body(
+                                            &display_text,
+                                            pal.is_dark,
+                                            &tab.resp_search,
+                                        );
+                                        ui.label(job);
+                                        return;
+                                    }
+                                    let summary = format!(
+                                        "Binary response · {} · {}",
+                                        if content_type.is_empty() { "unknown type" } else { &content_type },
+                                        format_bytes(resp.body.len())
+                                    );
+                                    ui.label(RichText::new(summary).color(pal.text_secondary));
+                                    ui.add_space(6.0);
+                                    if binary_view::is_raster_image(&content_type) {
+                                        let image = tab.resp_image.get_or_insert_with(|| {
+                                            binary_view::decode_image_texture(
+                                                ui.ctx(),
+                                                &format!("resp_image_{}", tab.id),
+                                                &resp.body,
+                                            )
+                                        });
+                                        match image {
+                                            Ok(texture) => {
+                                                let [w, h] = texture.size();
+                                                ui.label(
+                                                    RichText::new(format!("{w} × {h} px"))
+                                                        .small()
+                                                        .color(pal.text_muted),
+                                                );
+                                                ui.add(
+                                                    egui::Image::new(egui::load::SizedTexture::from_handle(texture))
+                                                        .max_size(Vec2::new(ui.available_width().max(64.0), 480.0))
+                                                        .fit_to_original_size(4.0),
+                                                );
+                                                return;
+                                            }
+                                            Err(err) => {
+                                                ui.colored_label(pal.error, format!("Image could not be decoded: {err}"));
+                                            }
+                                        }
+                                    }
+                                    let shown = resp.body.len().min(binary_view::HEX_PREVIEW_BYTES);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "First {shown} bytes (use Save Response to keep the full body):"
+                                        ))
+                                        .small()
+                                        .color(pal.text_muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(binary_view::hex_preview(&resp.body))
+                                            .monospace()
+                                            .color(pal.text_primary),
+                                    );
                                 });
                             });
                     }
@@ -2256,6 +2341,9 @@ impl eframe::App for ApiTesterApp {
 
         self.handle_shortcuts(ctx);
         self.drain_messages();
+        if let Some(tab) = self.tabs.get(self.active_tab).and_then(AppTab::as_request) {
+            self.last_request_tab = Some(tab.id);
+        }
 
         let pal = Palette::for_mode(!matches!(self.settings.theme, ThemeMode::Light));
         self.render_top_bar(ctx, &pal);
@@ -2520,20 +2608,30 @@ fn merge_var_map(target: &mut Vec<Variable>, updates: &HashMap<String, String>) 
 
 /// Syncs `RequestItem::params` from the query portion of `url`.
 pub fn sync_params_from_url(url: &str, params: &mut Vec<KeyValue>) {
-    let Some((_, query)) = url.split_once('?') else {
-        return;
-    };
-    let parsed: Vec<KeyValue> = query
+    let query = url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(""))
+        .unwrap_or("");
+    // Enabled params mirror the URL query; disabled ones are not in the URL, so keep them.
+    let mut synced: Vec<KeyValue> = query
         .split('&')
         .filter(|pair| !pair.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => KeyValue::new(k, v),
-            None => KeyValue::new(pair, ""),
+        .map(|pair| {
+            let mut kv = match pair.split_once('=') {
+                Some((k, v)) => KeyValue::new(k, v),
+                None => KeyValue::new(pair, ""),
+            };
+            if let Some(old) = params
+                .iter()
+                .find(|p| p.enabled && p.key == kv.key && p.value == kv.value)
+            {
+                kv.description = old.description.clone();
+            }
+            kv
         })
         .collect();
-    if !parsed.is_empty() {
-        *params = parsed;
-    }
+    synced.extend(params.iter().filter(|p| !p.enabled).cloned());
+    *params = synced;
 }
 
 /// Syncs the query string of `url` from enabled entries in `params`.
@@ -2558,71 +2656,6 @@ fn pretty_format_body(raw: &str) -> String {
         }
     }
     raw.to_string()
-}
-
-fn build_auth_context(req: &RequestItem, resolver: &VariableResolver) -> AuthRequestContext {
-    let mut url = resolver.resolve(&req.url);
-    let enabled_params: Vec<String> = req
-        .params
-        .iter()
-        .filter(|kv| kv.enabled && !kv.key.is_empty())
-        .map(|kv| {
-            format!(
-                "{}={}",
-                resolver.resolve(&kv.key),
-                resolver.resolve(&kv.value)
-            )
-        })
-        .collect();
-    if !enabled_params.is_empty() && !url.contains('?') {
-        url.push('?');
-        url.push_str(&enabled_params.join("&"));
-    } else if !enabled_params.is_empty() {
-        let existing_query = url
-            .split_once('?')
-            .map(|(_, q)| q.to_string())
-            .unwrap_or_default();
-        for p in enabled_params {
-            if !existing_query.split('&').any(|part| part == p) {
-                url.push('&');
-                url.push_str(&p);
-            }
-        }
-    }
-
-    let body = match &req.body {
-        RequestBody::Raw { content, .. } => resolver.resolve(content).into_bytes(),
-        RequestBody::UrlEncoded(fields) => fields
-            .iter()
-            .filter(|kv| kv.enabled && !kv.key.is_empty())
-            .map(|kv| format!("{}={}", resolver.resolve(&kv.key), resolver.resolve(&kv.value)))
-            .collect::<Vec<_>>()
-            .join("&")
-            .into_bytes(),
-        RequestBody::GraphQL { query, variables } => {
-            let vars_json: serde_json::Value = serde_json::from_str(&resolver.resolve(variables))
-                .unwrap_or_else(|_| serde_json::json!({}));
-            serde_json::json!({
-                "query": resolver.resolve(query),
-                "variables": vars_json,
-            })
-            .to_string()
-            .into_bytes()
-        }
-        _ => Vec::new(),
-    };
-
-    AuthRequestContext {
-        method: req.method.as_str().to_string(),
-        url,
-        headers: req
-            .headers
-            .iter()
-            .filter(|h| h.enabled)
-            .map(|h| (resolver.resolve(&h.key), resolver.resolve(&h.value)))
-            .collect(),
-        body,
-    }
 }
 
 fn resolve_auth_variables(auth: &AuthConfig, resolver: &VariableResolver) -> AuthConfig {
@@ -2759,6 +2792,7 @@ fn format_bytes(bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use apitester_auth::apply_auth;
     use apitester_import_export::generate_code;
     use tempfile::tempdir;
 
@@ -2834,6 +2868,23 @@ mod tests {
         let mut url = "https://api.example.com/items?page=2&sort=asc".to_string();
         sync_url_from_params(&mut url, &params);
         assert_eq!(url, "https://api.example.com/items?page=2");
+    }
+
+    #[test]
+    fn removing_the_query_from_the_url_removes_enabled_params() {
+        let mut params = Vec::new();
+        sync_params_from_url("https://api.test/echo?q=1&r=2", &mut params);
+        params[0].description = "kept".into();
+        params[1].enabled = false;
+
+        sync_params_from_url("https://api.test/echo?q=1", &mut params);
+        assert_eq!(params.len(), 2);
+        assert_eq!((params[0].key.as_str(), params[0].description.as_str()), ("q", "kept"));
+        assert!(!params[1].enabled, "disabled param must survive URL edits");
+
+        sync_params_from_url("https://api.test/echo", &mut params);
+        assert_eq!(params.len(), 1);
+        assert!(!params[0].enabled);
     }
 
     #[test]

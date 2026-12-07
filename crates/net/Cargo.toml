@@ -9,6 +9,7 @@ apitester-core.workspace = true
 bytes = "1"
 chrono.workspace = true
 futures-util = "0.3"
+mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "multipart", "gzip", "brotli", "deflate", "stream", "json", "http2"] }
 rumqttc = "0.24"
 serde.workspace = true

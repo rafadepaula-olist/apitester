@@ -938,3 +938,23 @@ fn security_codegen_and_openapi_hardening() {
     let col = import_openapi(cyclic_openapi).expect("cyclic openapi should not fail");
     assert_eq!(col.items.len(), 1);
 }
+
+#[test]
+fn openapi_without_servers_uses_base_url_variable() {
+    let json = r#"{
+        "openapi": "3.0.3",
+        "info": { "title": "No Servers", "version": "1" },
+        "paths": { "/users": { "get": { "summary": "List users" } } }
+    }"#;
+
+    let col = import_openapi(json).expect("import openapi");
+    assert!(col.variables.iter().any(|v| v.key == "baseUrl" && v.value.is_empty()));
+    let req = match &col.items[0] {
+        CollectionNode::Request(r) => r,
+        CollectionNode::Folder(f) => match &f.items[0] {
+            CollectionNode::Request(r) => r,
+            _ => panic!("expected request"),
+        },
+    };
+    assert_eq!(req.url, "{{baseUrl}}/users");
+}

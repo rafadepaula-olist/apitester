@@ -2,21 +2,22 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use apitester_auth::{
-    apply_auth, resolve_auth, AsapConfig, AuthConfig, AuthRequestContext, AwsV4Config,
+    resolve_auth, AsapConfig, AuthConfig, AuthRequestContext, AwsV4Config,
     DigestConfig, EdgeGridConfig, HawkConfig, JwtConfig, NtlmConfig, OAuth1Config, OAuth2Config,
 };
 use apitester_core::models::{
-    AppSettings, Collection, CollectionNode, ConsoleLogEntry, RequestBody, RequestItem,
+    AppSettings, Collection, CollectionNode, ConsoleLogEntry, Cookie, RequestBody, RequestItem,
     ResponseData, TestResult,
 };
 use apitester_core::variables::{VariableContext, VariableResolver, VariableScope};
-use apitester_net::{HttpClient, HttpRequestOptions};
+use apitester_net::{resolve_request_url, HttpClient};
 use apitester_scripting::{run_script, ScriptExecutionInput};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::error::RunnerError;
+use crate::execute::{execute_with_auth, merge_cookies};
 
 /// Configuration for running a [`Collection`].
 #[derive(Debug, Clone)]
@@ -188,6 +189,8 @@ pub async fn run_collection(
         ..Default::default()
     };
 
+    // Cookie jar shared by every request of the run (like Newman), fed by `Set-Cookie`.
+    let mut cookie_jar: Vec<Cookie> = Vec::new();
     let mut aborted = false;
     for iteration in 0..total_iterations {
         if aborted {
@@ -256,7 +259,9 @@ pub async fn run_collection(
             }
 
             let resolver = VariableResolver::new(vars.clone());
-            let resolved_url = resolver.resolve(&req.url);
+            let resolved_url = resolve_request_url(req, &resolver, &[])
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| resolver.resolve(&req.url));
             let mut response_data: Option<ResponseData> = None;
 
             // 2. Resolve auth & execute HTTP request if pre-request succeeded.
@@ -265,63 +270,59 @@ pub async fn run_collection(
                 let resolved_auth = resolve_auth_variables(effective_auth, &resolver);
                 let auth_ctx = build_auth_context(req, &resolver);
 
-                match apply_auth(&resolved_auth, &auth_ctx) {
-                    Ok(auth_app) => {
-                        let http_opts = HttpRequestOptions {
-                            extra_headers: auth_app.headers,
-                            extra_query: auth_app.query_params,
-                            cookies: Vec::new(),
-                            settings: options.settings.clone(),
-                        };
+                match execute_with_auth(
+                    &client,
+                    req,
+                    &vars,
+                    &resolved_auth,
+                    &auth_ctx,
+                    cookie_jar.clone(),
+                    options.settings.clone(),
+                )
+                .await
+                {
+                    Ok(mut resp) => {
+                        merge_cookies(&mut cookie_jar, &resp.cookies);
+                        all_logs.extend(resp.console_logs.clone());
 
-                        match client.execute(req, &vars, &http_opts).await {
-                            Ok(mut resp) => {
-                                all_logs.extend(resp.console_logs.clone());
-
-                                // 3. Run post-response test scripts.
-                                for script in &plan.post_scripts {
-                                    if script.trim().is_empty() {
-                                        continue;
-                                    }
-                                    let script_owned = script.to_string();
-                                    let script_input =
-                                        build_script_input(req, Some(resp.clone()), &vars);
-                                    let timeout_ms = options.script_timeout_ms;
-                                    let out = tokio::task::spawn_blocking(move || {
-                                        run_script(&script_owned, script_input, timeout_ms)
-                                    })
-                                    .await
-                                    .unwrap_or_default();
-                                    if out.error.is_none() {
-                                        apply_script_vars(&mut vars, &out);
-                                    }
-                                    all_tests.extend(out.test_results);
-                                    all_logs.extend(out.console_logs);
-                                    if out.stop_next_request {
-                                        stop_next_request = true;
-                                        next_request = None;
-                                    } else if let Some(nr) = out.next_request {
-                                        stop_next_request = false;
-                                        next_request = Some(nr);
-                                    }
-                                    if let Some(err) = out.error {
-                                        error_msg =
-                                            Some(format!("post-response script error: {err}"));
-                                        break;
-                                    }
-                                }
-
-                                resp.test_results = all_tests.clone();
-                                resp.console_logs = all_logs.clone();
-                                response_data = Some(resp);
+                        // 3. Run post-response test scripts.
+                        for script in &plan.post_scripts {
+                            if script.trim().is_empty() {
+                                continue;
                             }
-                            Err(err) => {
-                                error_msg = Some(err.to_string());
+                            let script_owned = script.to_string();
+                            let script_input =
+                                build_script_input(req, Some(resp.clone()), &vars);
+                            let timeout_ms = options.script_timeout_ms;
+                            let out = tokio::task::spawn_blocking(move || {
+                                run_script(&script_owned, script_input, timeout_ms)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            if out.error.is_none() {
+                                apply_script_vars(&mut vars, &out);
+                            }
+                            all_tests.extend(out.test_results);
+                            all_logs.extend(out.console_logs);
+                            if out.stop_next_request {
+                                stop_next_request = true;
+                                next_request = None;
+                            } else if let Some(nr) = out.next_request {
+                                stop_next_request = false;
+                                next_request = Some(nr);
+                            }
+                            if let Some(err) = out.error {
+                                error_msg = Some(format!("post-response script error: {err}"));
+                                break;
                             }
                         }
+
+                        resp.test_results = all_tests.clone();
+                        resp.console_logs = all_logs.clone();
+                        response_data = Some(resp);
                     }
                     Err(err) => {
-                        error_msg = Some(format!("auth error: {err}"));
+                        error_msg = Some(err.to_string());
                     }
                 }
             }
@@ -488,27 +489,11 @@ fn apply_script_vars(
     vars.local = out.updated_local_vars.clone();
 }
 
-pub(crate) fn build_auth_context(
-    req: &RequestItem,
-    resolver: &VariableResolver,
-) -> AuthRequestContext {
-    let raw_url = resolver.resolve(&req.url);
-    let url = if let Ok(mut parsed) = url::Url::parse(&raw_url) {
-        {
-            let mut pairs = parsed.query_pairs_mut();
-            for kv in &req.params {
-                if kv.enabled && !kv.key.is_empty() {
-                    pairs.append_pair(&resolver.resolve(&kv.key), &resolver.resolve(&kv.value));
-                }
-            }
-        }
-        if parsed.query() == Some("") {
-            parsed.set_query(None);
-        }
-        parsed.to_string()
-    } else {
-        raw_url
-    };
+/// Builds the request details that auth providers sign, using the same final URL that is sent.
+pub fn build_auth_context(req: &RequestItem, resolver: &VariableResolver) -> AuthRequestContext {
+    let url = resolve_request_url(req, resolver, &[])
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| resolver.resolve(&req.url));
 
     let headers = req
         .headers
@@ -780,6 +765,54 @@ mod tests {
         });
 
         (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn cookies_set_by_one_request_are_sent_by_the_next() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let cookie = req_str
+                    .lines()
+                    .find_map(|l| l.strip_prefix("cookie: "))
+                    .unwrap_or("")
+                    .to_string();
+                let set_cookie = if req_str.starts_with("GET /set ") {
+                    "Set-Cookie: sid=abc; Path=/\r\n"
+                } else {
+                    ""
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n{set_cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{cookie}",
+                    cookie.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut collection = Collection::new("Cookies");
+        for (name, path) in [("set", "set"), ("read", "read")] {
+            collection.items.push(CollectionNode::Request(RequestItem::new(
+                name,
+                HttpMethod::Get,
+                format!("http://{addr}/{path}"),
+            )));
+        }
+
+        let report = run_collection(
+            &collection,
+            VariableContext::new(),
+            RunnerOptions::default(),
+            None,
+        )
+        .await;
+
+        let read = report.results[1].response.as_ref().expect("response");
+        assert_eq!(String::from_utf8_lossy(&read.body), "sid=abc");
     }
 
     #[test]

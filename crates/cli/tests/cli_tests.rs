@@ -255,3 +255,43 @@ async fn cli_import_export_and_codegen() {
         );
     }
 }
+
+#[tokio::test]
+async fn cli_run_accepts_single_request_file_and_env_var_overrides() {
+    let addr = start_mock_server().await;
+    let dir = tempdir().expect("tempdir");
+
+    let mut req = RequestItem::new("Single", HttpMethod::Get, "{{baseUrl}}/ok");
+    req.scripts.post_response =
+        "pm.test('status is 200', () => { pm.response.to.have.status(200); });".into();
+    let req_path = dir.path().join("request.json");
+    fs::write(&req_path, serde_json::to_string_pretty(&req).unwrap()).expect("write request");
+
+    let base = format!("baseUrl=http://{addr}");
+    let cli = Cli::try_parse_from([
+        "apitester",
+        "run",
+        req_path.to_str().unwrap(),
+        "--env-var",
+        base.as_str(),
+        "--json",
+    ])
+    .expect("parse run --env-var");
+
+    let out = execute(cli).await.expect("execute run");
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("json report");
+    assert_eq!(report["total_requests"], 1);
+    assert_eq!(report["passed_tests"], 1);
+    assert_eq!(out.exit_code, 0);
+
+    let bad = Cli::try_parse_from([
+        "apitester",
+        "run",
+        req_path.to_str().unwrap(),
+        "--env-var",
+        "no-equals-sign",
+    ])
+    .expect("parse bad --env-var");
+    let err = execute(bad).await.expect_err("bad --env-var must fail");
+    assert!(err.to_string().contains("KEY=VALUE"));
+}

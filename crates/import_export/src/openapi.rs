@@ -87,9 +87,15 @@ pub fn import_openapi(content: &str) -> ImportExportResult<Collection> {
     };
 
     let mut variables = Vec::new();
-    if !base_url.is_empty() {
+    // Without a usable absolute server URL, requests point at `{{baseUrl}}` so the user sets the
+    // host once (collection variable or environment) instead of editing every request.
+    let base_url = if base_url.contains("://") {
         variables.push(Variable::new("baseUrl", &base_url));
-    }
+        base_url
+    } else {
+        variables.push(Variable::new("baseUrl", ""));
+        format!("{{{{baseUrl}}}}{}", base_url.trim_end_matches('/'))
+    };
 
     // Preserve declared tag order and descriptions.
     let mut tag_order: Vec<String> = Vec::new();

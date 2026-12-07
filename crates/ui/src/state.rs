@@ -150,6 +150,8 @@ pub struct WorkbenchTab {
     pub resp_sub_tab: ResponseSubTab,
     pub resp_body_view: ResponseBodyView,
     pub resp_search: String,
+    /// Decoded image of the current response body (or the decode error), built on first view.
+    pub resp_image: Option<Result<egui::TextureHandle, String>>,
     pub last_error: Option<String>,
 
     // GraphQL introspection output
@@ -220,6 +222,7 @@ impl WorkbenchTab {
             resp_sub_tab: ResponseSubTab::Body,
             resp_body_view: ResponseBodyView::Pretty,
             resp_search: String::new(),
+            resp_image: None,
             last_error: None,
             graphql_schema_json: None,
             ws_connected: false,
@@ -350,4 +353,5 @@ pub enum UiMessage {
     LoadFinished(LoadTestSummary),
     ImportFilePicked(Result<Option<PathBuf>, String>),
     ExportFileSaved(Result<Option<PathBuf>, String>),
+    ResponseSaved(Result<Option<PathBuf>, String>),
 }

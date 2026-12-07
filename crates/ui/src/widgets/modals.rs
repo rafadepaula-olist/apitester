@@ -300,7 +300,7 @@ pub fn render_import_export_tab(ui: &mut Ui, ctx: &egui::Context, app: &mut ApiT
                     let egui_ctx = ctx.clone();
                     status = "Opening save dialog...".into();
                     app.rt.spawn(async move {
-                        let res = save_export_file_async(default_name, content_to_save).await;
+                        let res = save_file_async(default_name, content_to_save.into_bytes()).await;
                         let _ = tx.send(UiMessage::ExportFileSaved(res));
                         egui_ctx.request_repaint();
                     });
@@ -670,9 +670,9 @@ async fn pick_import_file_async() -> Result<Option<std::path::PathBuf>, String> 
 }
 
 /// Opens a non-blocking async save dialog and writes `content` to disk.
-async fn save_export_file_async(
+pub(crate) async fn save_file_async(
     default_name: &str,
-    content: String,
+    content: Vec<u8>,
 ) -> Result<Option<std::path::PathBuf>, String> {
     let chosen = {
         #[cfg(target_os = "linux")]
@@ -740,7 +740,7 @@ async fn pick_file_via_zenity(
     if save {
         cmd.arg("--save")
             .arg("--confirm-overwrite")
-            .arg("--title=Save Export");
+            .arg("--title=Save File");
         if let Some(name) = default_name {
             cmd.arg(format!("--filename={name}"));
         }
@@ -1094,7 +1094,9 @@ fn render_collection_runner_view(ui: &mut Ui, app: &mut ApiTesterApp, pal: &Pale
                         match r.status {
                             Some(code) => status_badge(ui, code, "", pal.is_dark),
                             None => {
-                                ui.colored_label(pal.error, r.error.as_deref().unwrap_or("ERR"));
+                                let err = r.error.as_deref().unwrap_or("ERR");
+                                ui.colored_label(pal.error, truncate_chars(err, 60))
+                                    .on_hover_text(err);
                             }
                         }
                         ui.label(RichText::new(format!("{:.1} ms", r.duration_ms)).color(pal.text_secondary));
@@ -1142,11 +1144,7 @@ fn render_load_tester_view(ui: &mut Ui, app: &mut ApiTesterApp, pal: &Palette) {
                 }
                 ui.spinner();
             } else if primary_button(ui, "Start Load Test", Vec2::new(128.0, 32.0)).clicked() {
-                let target_tab = app
-                    .tabs
-                    .iter()
-                    .find_map(AppTab::as_request);
-                if let Some(tab) = target_tab {
+                if let Some(tab) = app.load_test_target() {
                     let req = tab.request.clone();
                     let vars = app.build_variable_context(tab.collection_id);
                     let auth = tab
@@ -1206,6 +1204,13 @@ fn render_load_tester_view(ui: &mut Ui, app: &mut ApiTesterApp, pal: &Palette) {
                 }
             }
         });
+
+        ui.add_space(6.0);
+        let target = app
+            .load_test_target()
+            .map(|t| format!("Target: {} {}  ({})", t.request.method.as_str(), t.request.url, t.title))
+            .unwrap_or_else(|| "Target: no request tab open".into());
+        ui.label(RichText::new(target).small().color(pal.text_secondary));
     });
 
     ui.add_space(10.0);
@@ -1236,7 +1241,7 @@ fn render_load_tester_view(ui: &mut Ui, app: &mut ApiTesterApp, pal: &Palette) {
         });
     } else {
         ui.label(
-            RichText::new("Select a load profile and click Start Load Test to benchmark the active request.")
+            RichText::new("Select a load profile and click Start Load Test to benchmark the target request.")
                 .color(pal.text_muted),
         );
     }
@@ -1321,6 +1326,16 @@ fn draw_load_chart(ui: &mut Ui, points: &[LoadTimelinePoint], pal: &Palette) {
     }
 }
 
+/// Shortens `text` to at most `max` characters, ending with an ellipsis when cut.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1374,3 +1389,4 @@ mod tests {
         assert_eq!(app.collections[0].items.len(), 1);
     }
 }
+

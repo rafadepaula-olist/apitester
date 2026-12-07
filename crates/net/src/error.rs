@@ -9,6 +9,9 @@ pub enum NetError {
     #[error("Invalid URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
 
+    #[error("Invalid URL `{0}`: relative URL without a scheme and host; set a full base URL (for example the `baseUrl` variable)")]
+    RelativeUrl(String),
+
     #[error("Invalid HTTP method: {0}")]
     InvalidMethod(String),
 

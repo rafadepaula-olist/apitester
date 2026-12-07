@@ -87,7 +87,7 @@ impl HttpClient {
         let resolver = VariableResolver::new(vars.clone());
         let mut logs = Vec::new();
 
-        let url = build_resolved_url(req, &resolver, &opts.extra_query)?;
+        let url = resolve_request_url(req, &resolver, &opts.extra_query)?;
         let method = Method::from_bytes(req.method.as_str().as_bytes())
             .map_err(|_| NetError::InvalidMethod(req.method.as_str().to_string()))?;
 
@@ -200,7 +200,7 @@ impl HttpClient {
         opts: &HttpRequestOptions,
     ) -> NetResult<mpsc::Receiver<NetResult<SseEvent>>> {
         let resolver = VariableResolver::new(vars.clone());
-        let url = build_resolved_url(req, &resolver, &opts.extra_query)?;
+        let url = resolve_request_url(req, &resolver, &opts.extra_query)?;
         let method = Method::from_bytes(req.method.as_str().as_bytes())
             .map_err(|_| NetError::InvalidMethod(req.method.as_str().to_string()))?;
 
@@ -296,19 +296,44 @@ impl HttpClient {
     }
 }
 
-fn build_resolved_url(
+/// Resolves the final request URL: variables in the URL, enabled `params`, and `extra_query`.
+///
+/// The URL bar can already hold the query string that mirrors `params` (the UI keeps both in
+/// sync), so a param that already appears verbatim in the URL query is not appended again.
+pub fn resolve_request_url(
     req: &RequestItem,
     resolver: &VariableResolver,
     extra_query: &[(String, String)],
 ) -> NetResult<Url> {
     let raw_url = resolver.resolve(&req.url);
-    let mut url = Url::parse(&raw_url)?;
+    let existing_pairs: Vec<&str> = raw_url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(""))
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut url = match Url::parse(&raw_url) {
+        Ok(url) => url,
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            return Err(NetError::RelativeUrl(raw_url));
+        }
+        Err(e) => return Err(NetError::InvalidUrl(e)),
+    };
 
     {
         let mut pairs = url.query_pairs_mut();
         for kv in &req.params {
             if kv.enabled && !kv.key.is_empty() {
-                pairs.append_pair(&resolver.resolve(&kv.key), &resolver.resolve(&kv.value));
+                let key = resolver.resolve(&kv.key);
+                let value = resolver.resolve(&kv.value);
+                let pair = format!("{key}={value}");
+                let in_url = existing_pairs
+                    .iter()
+                    .any(|p| *p == pair || (value.is_empty() && *p == key));
+                if !in_url {
+                    pairs.append_pair(&key, &value);
+                }
             }
         }
         for (k, v) in extra_query {
@@ -607,15 +632,19 @@ async fn apply_body(
                             .and_then(|n| n.to_str())
                             .unwrap_or("file")
                             .to_string();
-                        let mut part = reqwest::multipart::Part::bytes(bytes).file_name(filename);
-                        if let Some(ct) = content_type {
-                            if !ct.is_empty() {
-                                part = part.mime_str(ct).map_err(|e| NetError::InvalidHeader {
-                                    name: "content-type".into(),
-                                    reason: e.to_string(),
-                                })?;
-                            }
-                        }
+                        let mime = match content_type {
+                            Some(ct) if !ct.is_empty() => ct.clone(),
+                            _ => mime_guess::from_path(&resolved_path)
+                                .first_or_octet_stream()
+                                .to_string(),
+                        };
+                        let part = reqwest::multipart::Part::bytes(bytes)
+                            .file_name(filename)
+                            .mime_str(&mime)
+                            .map_err(|e| NetError::InvalidHeader {
+                                name: "content-type".into(),
+                                reason: e.to_string(),
+                            })?;
                         form = form.part(key, part);
                     }
                 }
@@ -752,7 +781,6 @@ fn log_entry(level: ConsoleLogLevel, message: String) -> ConsoleLogEntry {
 mod tests {
     use apitester_core::models::{FormField, HttpMethod};
     use apitester_core::variables::VariableScope;
-    use tempfile::NamedTempFile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -822,7 +850,7 @@ mod tests {
         let resp_raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string();
         let (base_url, server) = spawn_mock_http(resp_raw).await;
 
-        let mut tmp = NamedTempFile::new().unwrap();
+        let mut tmp = tempfile::Builder::new().suffix(".txt").tempfile().unwrap();
         std::io::Write::write_all(&mut tmp, b"hello-file").unwrap();
 
         let mut req = RequestItem::new("Upload", HttpMethod::Post, format!("{base_url}/upload"));
@@ -840,6 +868,48 @@ mod tests {
         assert_eq!(res.status, 200);
         assert!(received.contains("multipart/form-data"));
         assert!(received.contains("hello-file"));
+        assert!(
+            received.contains("Content-Type: text/plain"),
+            "file part must carry a guessed Content-Type: {received}"
+        );
+    }
+
+    #[test]
+    fn resolve_request_url_does_not_duplicate_params_already_in_url() {
+        let mut req = RequestItem::new("Q", HttpMethod::Get, "http://h/echo?x=1&flag&b=two");
+        req.params = vec![
+            KeyValue::new("x", "1"),
+            KeyValue::new("flag", ""),
+            KeyValue::new("b", "two"),
+            KeyValue::new("extra", "yes"),
+        ];
+        let mut disabled = KeyValue::new("off", "1");
+        disabled.enabled = false;
+        req.params.push(disabled);
+
+        let url = resolve_request_url(&req, &VariableResolver::new(VariableContext::new()), &[])
+            .unwrap();
+        assert_eq!(url.as_str(), "http://h/echo?x=1&flag&b=two&extra=yes");
+    }
+
+    #[test]
+    fn resolve_request_url_appends_params_when_url_has_no_query() {
+        let mut vars = VariableContext::new();
+        vars.set(VariableScope::Environment, "v", "a b");
+        let mut req = RequestItem::new("Q", HttpMethod::Get, "http://h/items");
+        req.params = vec![KeyValue::new("q", "{{v}}"), KeyValue::new("q", "c")];
+        let url = resolve_request_url(&req, &VariableResolver::new(vars), &[("k".into(), "v".into())])
+            .unwrap();
+        assert_eq!(url.as_str(), "http://h/items?q=a+b&q=c&k=v");
+    }
+
+    #[test]
+    fn resolve_request_url_reports_relative_url_clearly() {
+        let req = RequestItem::new("Rel", HttpMethod::Get, "{{baseUrl}}/users");
+        let err = resolve_request_url(&req, &VariableResolver::new(VariableContext::new()), &[])
+            .unwrap_err();
+        assert!(matches!(err, NetError::RelativeUrl(_)), "got {err:?}");
+        assert!(err.to_string().contains("baseUrl"));
     }
 
     #[tokio::test]

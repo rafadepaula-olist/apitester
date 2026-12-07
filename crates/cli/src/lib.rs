@@ -98,6 +98,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub env: Option<PathBuf>,
 
+    /// Set an environment variable, overriding the `--env` file (repeatable), e.g. `baseUrl=http://localhost:8080`.
+    #[arg(long = "env-var", value_name = "KEY=VALUE")]
+    pub env_vars: Vec<String>,
+
     /// Path to iteration data file (CSV or JSON array of objects).
     #[arg(long)]
     pub data: Option<PathBuf>,
@@ -266,8 +270,19 @@ pub fn parse_collection_str(raw: &str) -> Result<Collection, CliError> {
         .as_object()
         .is_some_and(|o| o.contains_key("info") && o.contains_key("item"));
 
+    // A single native request (e.g. the output of `import --format curl`) runs as a
+    // one-request collection.
+    let is_single_request = val.as_object().is_some_and(|o| {
+        o.contains_key("method") && o.contains_key("url") && !o.contains_key("items")
+    });
+
     if is_postman {
         Ok(import_postman_collection(raw)?)
+    } else if is_single_request {
+        let req: RequestItem = serde_json::from_value(val)?;
+        let mut col = Collection::new(&req.name);
+        col.items.push(CollectionNode::Request(req));
+        Ok(col)
     } else {
         Ok(serde_json::from_value(val)?)
     }
@@ -295,6 +310,13 @@ async fn cmd_run(args: RunArgs) -> Result<CommandOutput, CliError> {
     if let Some(env_path) = &args.env {
         let env = load_environment(env_path)?;
         vars.load_variables(VariableScope::Environment, &env.variables);
+    }
+    for pair in &args.env_vars {
+        let (key, value) = pair
+            .split_once('=')
+            .filter(|(k, _)| !k.trim().is_empty())
+            .ok_or_else(|| CliError::Usage(format!("--env-var expects KEY=VALUE, got `{pair}`")))?;
+        vars.set(VariableScope::Environment, key.trim(), value);
     }
 
     let data_rows = if let Some(data_path) = &args.data {

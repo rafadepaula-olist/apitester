@@ -15,7 +15,7 @@ pub use grpc::{
     call_unary, decode_grpc_frame, encode_grpc_frame, parse_proto, GrpcUnaryRequest,
     GrpcUnaryResponse, ProtoField, ProtoMessage, ProtoMethod, ProtoSchema, ProtoService,
 };
-pub use http::{HttpClient, HttpRequestOptions, SseEvent};
+pub use http::{resolve_request_url, HttpClient, HttpRequestOptions, SseEvent};
 pub use mcp::{McpClient, McpResource, McpTool};
 pub use mqtt::{MqttClient, MqttConfig, MqttEvent, MqttIncomingMessage};
 pub use socketio::{SocketIoClient, SocketIoEvent};
